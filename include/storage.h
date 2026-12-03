@@ -6,30 +6,6 @@
 #include "../include/common.h"
 #include "task.h"                 /* TaskStatus */
 
-typedef enum { FILE_PENDING = 0, FILE_READY } FileState;
-
-typedef struct {
-    char name[MAX_FILENAME_LEN + 1];
-    size_t size;
-    FileState state;
-} FileEntry;
-
-typedef struct {
-    char name[MAX_USERNAME_LEN + 1];
-    pthread_mutex_t lock;         /* protects everything below */
-    size_t used;                  /* sum of READY sizes */
-    size_t reserved;              /* sum of PENDING sizes */
-    size_t nfiles;
-    FileEntry files[MAX_FILES_PER_USER];
-} UserStore;
-
-typedef struct {
-    char root[256];
-    UserStore *stores[MAX_USERS];
-    size_t nstores;
-    pthread_rwlock_t lock;        /* protects stores[], nstores */
-} Storage;
-
 /* 0 ok, -1 error. Creates root if missing, rebuilds metadata from disk,
  * deletes leftover "~" temp files. Single-threaded. */
 int  storage_init(Storage *s, const char *root);

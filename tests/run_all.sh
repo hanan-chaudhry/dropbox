@@ -37,3 +37,11 @@ gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude -
 gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude -fsanitize=address -o queue_test_asan tests/queue_test.c src/queue.c && timeout 300 ./queue_test_asan
 
 valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all ./queue_test
+
+gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude -o storage_test tests/storage_test.c src/storage.c && timeout 120 ./storage_test
+
+gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude -fsanitize=thread -o storage_test_tsan tests/storage_test.c src/storage.c && timeout 300 ./storage_test_tsan
+
+gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude -fsanitize=address -o storage_test_asan tests/storage_test.c src/storage.c && timeout 300 ./storage_test_asan
+
+valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all ./storage_test

@@ -2,13 +2,14 @@
 #define COMMON_H
 
 #define AGING_STEP 16
+#define ROOT_SIZE 256
 #define PQ_MAX_PRIORITY 2
 #define MAX_PASSWORD_LEN 64
 #define MAX_USERNAME_LEN 32
 #define MIN_USERNAME_LEN 3
 #define MIN_PASSWORD_LEN 2
-#define MAX_FILENAME_LEN 64
-#define MIN_FILENAME_LEN 3
+#define MAX_FILENAME_LEN 63
+#define MIN_FILENAME_LEN 1
 #define USER_QUOTA_BYTES (1024 * 1024)
 #define MAX_FILE_BYTES (256 * 1024)
 #define MAX_USERS 1024
@@ -54,10 +55,15 @@ typedef enum {
     ST_BADNAME
 } TaskStatus;
 
+typedef enum { 
+    FILE_PENDING = 0, 
+    FILE_READY 
+} FileState;
+
 typedef struct {
     Command cmd;
-    char    user[MAX_USERNAME_LEN];
-    char    filename[MAX_FILENAME_LEN];
+    char    user[MAX_USERNAME_LEN + 1];
+    char    filename[MAX_FILENAME_LEN + 1];
     char   *payload;            /* UPLOAD: bytes read from the socket      */
     size_t  payload_len;
     /* ---- bonus: priority queue ---- */
@@ -99,5 +105,26 @@ typedef struct {
     size_t count;
     pthread_rwlock_t lock;
 } UserTable;
+typedef struct {
+    char name[MAX_FILENAME_LEN + 1];
+    size_t size;
+    FileState state;
+} FileEntry;
+
+typedef struct {
+    char name[MAX_USERNAME_LEN + 1];
+    pthread_mutex_t lock;         /* protects everything below */
+    size_t used;                  /* sum of READY sizes */
+    size_t reserved;              /* sum of PENDING sizes */
+    size_t nfiles;
+    FileEntry files[MAX_FILES_PER_USER];
+} UserStore;
+
+typedef struct {
+    char root[ROOT_SIZE + 1];
+    UserStore *stores[MAX_USERS];
+    size_t nstores;
+    pthread_rwlock_t lock;        /* protects stores[], nstores */
+} Storage;
 
 #endif
