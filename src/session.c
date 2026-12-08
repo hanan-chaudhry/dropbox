@@ -1,24 +1,3 @@
-/* Assumptions (copy into report):
- *  - Commands are case-sensitive, tokens are separated by exactly one space.
- *  - A known command that needs login gives ERR NOAUTH before login; an
- *    unknown word gives ERR BADCMD.
- *  - A bad UPLOAD size closes the session (the framing can't be trusted).
- *    A bad filename after a valid size consumes the payload and continues.
- *  - SIGNUP or LOGIN while logged in gives ERR BADCMD.
- *  - A peer silent for SESSION_IO_TIMEOUT_S seconds mid-line, mid-payload or
- *    while not reading our reply is dropped. Idle time BETWEEN commands has no
- *    timeout, it ends only when the peer closes or the server stops.
- *  - Lines end with a bare \n. A \r stays in the token and the validators
- *    reject it, so telnet-style clients get errors. Our own client sends \n.
- *
- * RULES (also for the report):
- *  - Only this file touches client sockets. No file I/O here.
- *  - The Task's user is the logged-in name, never text from the line.
- *  - Every Task created here is destroyed here, on every path, exactly once.
- *  - Never log passwords or whole lines.
- * "a slow-drip or non-reading client can hold a client thread for up to N seconds"
- */
-
 #include "session.h"
 #include"pqueue.h"
 #include<ctype.h>
@@ -32,102 +11,6 @@
 #include<stdint.h>
 #include"task.h"
 #include <sys/socket.h>
-/* needs: <errno.h> <stdio.h> <stdlib.h> <string.h> <sys/socket.h> <sys/time.h>
- *        <unistd.h> plus net.h, storage.h (storage_valid_filename), common.h */
-
-/* ---- small helpers (all static, except session_status_line) ----
- *
- * set_timeouts(fd): setsockopt SO_RCVTIMEO and SO_SNDTIMEO with a struct
- *   timeval of SESSION_IO_TIMEOUT_S seconds. Check both returns. 0 / -1.
- *   (net.c's recv_line may perror on EAGAIN. Optionally make it silent there.)
- *
- * send_line(fd, text): send_all(text) then send_all("\n"). 0 / -1.
- *
- * split(line, argv, max): split IN PLACE on ' ', writing NULs. Returns the
- *   token count, or -1 if a token is empty (leading, trailing or double
- *   space) or there are more than max tokens. An empty line gives -1.
- *   Note: max is 4 is enough (UPLOAD f n is 3). Never call strtok.
- *
- * parse_size(text, &out): digits only (no sign, no space, not empty), at most
- *   10 digits, no overflow. Return 0 / -1. Do it by hand or strtoull with
- *   ALL of these checks: first char is a digit, errno == 0, *end == '\0'.
- *
- * session_status_line(cmd, status): the table above. Return NULL for ST_OK
- *   with CMD_DOWNLOAD or CMD_LIST. Unknown values give the INTERNAL line.
- *
- * run_task(ctx, cmd, user, filename, payload, payload_len, &t):
- *   1. t = task_create(...). On NULL: return "ERR BADCMD" if it was EINVAL
- *      (overlong name), else INTERNAL. In both cases the CALLER still owns the payload.
- *      On success the Task owns it.
- *   2. t->priority = LIST/DELETE: PRIO_HIGH, UPLOAD/DOWNLOAD: PRIO_NORMAL.
- *   3. pqueue_push(ctx->tasks, t, t->priority). On -1: task_destroy(t), t = NULL,
- *      INTERNAL.
- *      (Careful: after a SUCCESSFUL push, never touch t except through task_wait.)
- *   4. task_wait(t). Return 0 and hand the Task to the caller.
- *   The caller sends the reply and then task_destroy(t).
- *
- * ---- one function per command; each returns 0 = keep going, -1 = end session ----
- *
- * do_signup(ctx, fd, argc, argv)
- *   argc != 3 -> ERR BADCMD. users_signup(...):
- *     OK -> "OK signed up", EXISTS -> "ERR EXISTS", FULL -> "ERR FULL",
- *     INVALID -> "ERR BADCMD", ERROR -> "ERR INTERNAL".
- *   Signup does NOT log in. (Check your protocol table: it says only "OK signed up".)
- *
- * do_login(ctx, fd, argc, argv, char *user_out, int *logged_in)
- *   argc != 3 -> BADCMD. users_login(...): OK -> copy the name into user_out
- *   (check the length, user_out is char[MAX_USERNAME_LEN + 1]), *logged_in = 1,
- *   "OK logged in". Everything else -> "ERR AUTH" (INVALID and AUTH both).
- *   ERROR -> "ERR INTERNAL".
- *
- * do_upload(ctx, fd, user, argc, argv)
- *   1. argc != 3 -> BADCMD (nothing to drain: the framing is unknown).
- *   2. parse_size fails, or size == 0, or size > MAX_FILE_BYTES -> "ERR SIZE",
- *      return -1 (close).
- *   3. payload = malloc(size). NULL -> INTERNAL and return -1 (can't keep sync).
- *   4. recv_all(fd, payload, size). Failure -> free, return -1, no reply
- *      (the peer is gone or timed out; a mid-upload disconnect is NORMAL).
- *   5. run_task(CMD_UPLOAD, user, argv[1], payload, size). If the Task was not
- *      created, free the payload yourself. A bad name gives ST_BADNAME or an
- *      EINVAL from task_create -> "ERR BADCMD".
- *   6. reply session_status_line, task_destroy, return 0 (or -1 if send failed).
- *
- * do_download(ctx, fd, user, argc, argv)
- *   argc != 2 -> BADCMD. run_task(CMD_DOWNLOAD, ...). On ST_OK: guard that
- *   result != NULL, send "OK <result_len>\n" (snprintf into a char[32], check
- *   the return) then send_all(result, result_len). Any other status: its line.
- *   task_destroy once at the bottom.
- *
- * do_delete(...)   argc != 2 -> BADCMD. run_task(CMD_DELETE...). Reply by status.
- *
- * do_list(...)     argc != 1 -> BADCMD. run_task(CMD_LIST, user, NULL, NULL, 0).
- *   On ST_OK: n = number of '\n' in result. Send "OK <n>\n" then the body.
- *   (worker.c returns only the lines. This is where the count is made.)
- *
- * ---- session_run(fd, ctx) ----
- *   char user[MAX_USERNAME_LEN + 1] = ""; int logged_in = 0;
- *   if (set_timeouts(fd) != 0) return;
- *   for (;;) {
- *     1. w = wait_readable(fd, ctx->stop_fd). 0 -> stop, return. -1 -> return.
- *        (Readable can also mean EOF, which recv_line reports next.)
- *     2. char line[MAX_LINE_LEN]; r = recv_line(fd, line, sizeof line).
- *        r == -1 -> return (EOF, error, timeout, NUL byte).
- *        r == -2 -> send "ERR BADCMD" and return (the rest of the line is unread).
- *     3. argc = split(line, argv, 4). argc < 0 -> "ERR BADCMD", continue.
- *     4. Dispatch on argv[0] with strcmp:
- *          QUIT  (argc == 1)   -> "OK bye", return. (argc != 1: BADCMD.)
- *          SIGNUP / LOGIN      -> if logged_in: BADCMD, else the handlers.
- *          UPLOAD DOWNLOAD DELETE LIST -> if !logged_in: "ERR NOAUTH", else handler.
- *          anything else       -> "ERR BADCMD".
- *     5. A handler returning -1 ends the loop. A failed reply send also ends it.
- *   }
- *   Only one exit path that matters: return. The caller closes the fd.
- *
- * ---- client_main(arg) ----
- *   ctx = arg. while ((item = queue_pop(ctx->clients)) != NULL):
- *     fd = (int)(intptr_t)item - 1;  (match how main pushes: fd + 1)
- *     session_run(fd, ctx); if (close(fd) != 0) report with strerror/perror.
- *   return NULL. Do not close the queue here. Shutdown is main's job. */
 static int set_timeout(int fd) {
     struct timeval timeout;
     timeout.tv_sec = SESSION_IO_TIMEOUT_S;
@@ -210,10 +93,12 @@ const char *session_status_line(Command cmd, TaskStatus status) {
 static Task* run_task(SessionCtx *ctx, Command cmd, const char *user,const char *filename, char *payload, size_t payload_len,const char **err) {
     Task* rc = task_create(cmd, user, filename, payload, payload_len);
     if(!rc && errno == EINVAL) {
+        free(payload);
         *err = "ERR BADCMD";
         return NULL;
     }
     if(!rc) {
+        free(payload);
         *err = "ERR INTERNAL";
         return NULL;
     }
@@ -305,7 +190,6 @@ int do_upload(SessionCtx* ctx,int fd,const char* user,int argc,char* argv[]) {
     st = recv_all(fd, buf, s);
     if(st == -1) {
         free(buf);
-        send_line(fd, "ERR INTERNAL");
         return -1;
     }
     buf[s] = '\0';
@@ -313,7 +197,6 @@ int do_upload(SessionCtx* ctx,int fd,const char* user,int argc,char* argv[]) {
     Task* t = run_task(ctx, CMD_UPLOAD, user, argv[1],buf, s,(const char**) &err);
     if(t == NULL) {
         st = send_line(fd, err);
-        free(buf);
         return 0;
     }
     send_line(fd, session_status_line(CMD_UPLOAD, t->status));
@@ -427,10 +310,6 @@ int session_run(int fd, SessionCtx* ctx) {
         char line[MAX_LINE_LEN + 1] = {0};
         rc = recv_line(fd, line, MAX_LINE_LEN);
         if(rc == -1) return -1;
-        else if(rc == -2) {
-            send_line(fd, "ERR BADCMD");
-            return -1;
-        }
         char* argv[MAX_ARGS];
         int argc = split(line, argv, MAX_ARGS);
         if(argc == -1) {

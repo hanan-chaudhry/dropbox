@@ -4,7 +4,6 @@
 #include<stdlib.h>
 #include<stdio.h>
 #include"common.h"
-
 int queue_init(Queue *q, size_t cap);
 void queue_destroy(Queue *q);
 int queue_push(Queue *q, void *item);

@@ -1,27 +1,3 @@
-/* Assumptions (copy into report):
- *  - Metadata is in memory, rebuilt from storage/<user>/ at startup.
- *  - Uploads never overwrite: an existing (or pending) name -> ST_EXISTS.
- *  - Size 0 or > MAX_FILE_BYTES -> ST_SIZE. > MAX_FILES_PER_USER files -> ST_QUOTA.
- *  - Temp file for an upload is "<dir>/~<name>". '~' is not a legal filename
- *    char, and the PENDING reservation makes the temp name unique.
- *  - Downloads rely on POSIX: an open fd stays valid after unlink().
- *
- * LOCKS (put a version of this comment above the definitions):
- *  - Storage.lock (rwlock): protects stores[] / nstores. rdlock to look up,
- *    wrlock to add. Held ONLY while looking up/adding. Never held with another lock.
- *  - UserStore.lock (mutex): protects used, reserved, nfiles, files[].
- *    Held for metadata and for short syscalls (open, unlink), NEVER across
- *    the data write of an upload or the data read of a download.
- *  - Order: no nesting at all. Lookup returns the UserStore*, the table lock is
- *    released, then the user lock is taken. Stores are freed only in
- *    storage_destroy, after all threads have stopped.
- *  - INVARIANTS (under the user lock):
- *      I1 used     = sum of READY sizes
- *      I2 reserved = sum of PENDING sizes
- *      I3 used + reserved <= USER_QUOTA_BYTES, always
- *      I4 when idle: READY entries == files on disk, no temp files
- */
-
 #include "storage.h"
 #include<ctype.h>
 #include<stdio.h>
@@ -32,12 +8,6 @@
 #include<unistd.h>
 #include<sys/stat.h>
 #include<dirent.h>
-/* needs: <ctype.h> <dirent.h> <errno.h> <fcntl.h> <stdio.h> <stdlib.h>
- *        <string.h> <sys/stat.h> <sys/types.h> <unistd.h> */
-
-/* static write_all(fd, buf, len): loop write(); retry on EINTR; handle partial
- *   writes; a return of 0 is an error (do not spin). 0 ok / -1.
- * static read_all(fd, buf, len): same for read(); EOF before len bytes -> -1. */
 static int write_all(int fd,const char* buf, size_t len) {
     size_t sent = 0;
     while(sent < len) {
@@ -68,8 +38,6 @@ static int read_all(int fd, char* buf, size_t len) {
     }
     return 0;
 }
-/* static valid_username(s): 3..31 alnum (same rule as users.c). Check the length
- *   BEFORE anything else. Cast to unsigned char for isalnum. */
 static int valid_username(const char* username) {
     if (username == NULL) {
         errno = EINVAL;
@@ -82,8 +50,6 @@ static int valid_username(const char* username) {
     }
     return 1;
 }
-/* storage_valid_filename: 1..63 chars of [A-Za-z0-9._-]; reject "." and "..".
- *   NULL -> 0. Names containing '/' or '~' fail the charset check anyway. */
 int storage_valid_filename(const char *filename) {
     if (filename == NULL) {
         errno = EINVAL;
@@ -105,9 +71,6 @@ int storage_valid_filename(const char *filename) {
     }
     return 1;
 }
-/* static path_for(s, user, file may be NULL, tmp, buf, cap):
-   snprintf "<root>/<user>" or "<root>/<user>/<file>" or "<root>/<user>/~<file>".
-   CHECK snprintf's return for truncation (return -1 if it didn't fit). */
 static int path_for(const Storage *s, const char *user, const char *file,
                     int tmp, char *buf, size_t cap) {
     if(user == NULL) {
@@ -126,14 +89,6 @@ static int path_for(const Storage *s, const char *user, const char *file,
     }
     return 0;
 }
-/* static get_store(s, user, create):
- *   rdlock; scan stores[] by name; found -> unlock, return it.
- *   Not found and !create -> unlock, NULL.
- *   Else unlock, wrlock, RE-CHECK (another thread may have added it meanwhile),
- *   then: table full -> NULL; calloc a UserStore; copy name; mutex_init;
- *   mkdir(root/user, 0700) (EEXIST is fine); append to stores[]; nstores++; unlock.
- *   EVERY failure path: undo what you did (destroy mutex, free), UNLOCK, return NULL.
- *   Check pthread return codes (they return the code; use strerror, not perror). */
 static UserStore* get_store(Storage* s, const char* user, int create) {
     if(s == NULL || user == NULL || !valid_username(user))  {
         errno = EINTR;
@@ -170,10 +125,6 @@ static UserStore* get_store(Storage* s, const char* user, int create) {
     pthread_rwlock_unlock(&s->lock);
     return us;
 }
-/* static find_file(us, name): linear scan, returns index or -1.
- *   CALLER HOLDS us->lock. Say so in a comment.
- * static remove_entry(us, i): swap-remove (copy the LAST entry into slot i),
- *   nfiles--. CALLER HOLDS the lock. */
 static int remove_entry(UserStore* us, size_t i) {
     if(us == NULL) return -1;
     us->files[i] = us->files[us->nfiles - 1];
@@ -188,22 +139,6 @@ static ssize_t find_file(UserStore* us, const char* filename) {
     }
     return -1;
 }
-
-/* storage_init:
- *   - s == NULL or root == NULL -> EINVAL, -1.
- *   - memset the whole struct to 0 FIRST (so destroy is safe after a failure).
- *   - copy root (check it fits), rwlock_init (strerror on failure).
- *   - mkdir(root, 0700) (EEXIST ok), opendir(root).
- *   - for each entry that is a valid username: get_store(create=1), then opendir its dir.
- *       * name starts with '~'            -> unlink it (stale temp)
- *       * not a valid filename            -> warn, skip
- *       * not a regular file, size 0, or size > MAX_FILE_BYTES -> warn, skip
- *       * adding it would break I3 (used + size > USER_QUOTA_BYTES) or exceed
- *         MAX_FILES_PER_USER             -> warn, skip (never let used exceed
- *                                           the quota: the upload check subtracts)
- *       * otherwise add a READY entry, used += size.
- *   - check readdir (errno), stat, closedir. On any hard failure call
- *     storage_destroy and return -1. */
 int storage_init(Storage* s, const char* root) {
     if(s == NULL || root == NULL) {
         errno = EINTR;
@@ -288,9 +223,6 @@ int storage_init(Storage* s, const char* root) {
     closedir(dr);
     return 0;
 }
-/* storage_destroy: NULL-safe. For each store: mutex_destroy, free.
- *   Then rwlock_destroy. Leave the struct safe for a second call
- *   (e.g. nstores = 0 and a flag, or memset). Safe after a failed init. */
 void storage_destroy(Storage* s) {
     if(s == NULL) return;
     for(size_t i = 0;i < s->nstores;i++) {
@@ -299,24 +231,6 @@ void storage_destroy(Storage* s) {
     }
     pthread_rwlock_destroy(&s->lock);
 }
-/* storage_upload:
- *   1. validate user and file (ST_BADNAME), then len (ST_SIZE: 0 or > MAX_FILE_BYTES),
- *      BEFORE locking. data == NULL -> ST_BADNAME or ST_IOERR (document it).
- *   2. us = get_store(create=1), else ST_IOERR. Build the paths. lock us.
- *   3. find_file >= 0 (READY or PENDING) -> ST_EXISTS.
- *      nfiles == MAX_FILES_PER_USER -> ST_QUOTA.
- *      len > USER_QUOTA_BYTES - used - reserved -> ST_QUOTA (a subtraction, so it
- *      cannot wrap; safe because of I3).
- *      Otherwise add a PENDING entry, reserved += len. unlock.
- *      A rejection must leave NO entry behind.
- *   4. (no lock) open tmp with O_WRONLY|O_CREAT|O_EXCL, 0600. write_all. close
- *      (CHECK it). rename(tmp, final). Use one `int ok = 0;` set to 1 only after
- *      rename succeeds. (fsync is optional; if you add it, say so in the report.)
- *   5. lock us. FIND THE ENTRY AGAIN BY NAME (its index may have moved, because
- *      other threads swap-remove entries).
- *      ok:   state = READY, used += len, reserved -= len.
- *      fail: unlink(tmp) (ignore ENOENT), remove_entry, reserved -= len.
- *      unlock. Return ST_OK or ST_IOERR. */
 TaskStatus storage_upload(Storage *s, const char *user, const char *file,
                           const char *data, size_t len) {
     if(s == NULL || user == NULL || file == NULL) {
@@ -403,12 +317,6 @@ TaskStatus storage_upload(Storage *s, const char *user, const char *file,
     pthread_mutex_unlock(&us->lock);
     return ST_IOERR;
 }
-/* storage_download:
- *   validate (ST_BADNAME); us = get_store(create=0), NULL -> ST_NOTFOUND.
- *   lock; find a READY entry, else unlock + ST_NOTFOUND (PENDING counts as not found);
- *   copy the size; open(final, O_RDONLY) UNDER the lock (fail -> unlock, ST_IOERR);
- *   unlock. malloc(size) (check it); read_all; close the fd (always).
- *   Short read or failure -> free buf, ST_IOERR. On success *out, *out_len = size. */
 TaskStatus storage_download(Storage *s, const char *user, const char *file,
                             char **out, size_t *out_len) {
     if(s == NULL || user == NULL || file == NULL || !valid_username(user) || !storage_valid_filename(file)) {
@@ -449,11 +357,6 @@ TaskStatus storage_download(Storage *s, const char *user, const char *file,
     close(fd);
     return ST_OK;
 }
-/* storage_delete:
- *   validate; us = get_store(create=0), NULL -> ST_NOTFOUND. lock; find a READY entry
- *   (else unlock + ST_NOTFOUND); unlink(final) WHILE THE ENTRY STILL EXISTS
- *   (ENOENT ok; any other error -> keep the entry, unlock, ST_IOERR);
- *   used -= size; remove_entry; unlock; ST_OK. */
 TaskStatus storage_delete(Storage *s, const char *user, const char *file) {
     if (s == NULL || user == NULL || file == NULL || !valid_username(user) || !storage_valid_filename(file)) {
         return ST_BADNAME;
@@ -485,11 +388,6 @@ TaskStatus storage_delete(Storage *s, const char *user, const char *file) {
     pthread_mutex_unlock(&us->lock);
     return ST_OK;
 }
-/* storage_list: validate user (ST_BADNAME). Unknown user -> "" with ST_OK, *nfiles = 0
- *   (still malloc a 1-byte "" so *out is valid). Otherwise lock; size a buffer
- *   (worst case: nfiles * (MAX_FILENAME_LEN + 1 + 20 + 1) + 1) or do two passes;
- *   append "<name> <size>\n" for READY entries only, checking snprintf's return;
- *   NUL-terminate; unlock. *out_len excludes the NUL. */
 TaskStatus storage_list(Storage *s, const char *user,
                         char **out, size_t *out_len, size_t *nfiles) {
     if (s == NULL || user == NULL || !valid_username(user)) {
@@ -524,7 +422,6 @@ TaskStatus storage_list(Storage *s, const char *user,
     pthread_mutex_unlock(&us->lock);
     return ST_OK;
 }
-/* storage_used: get_store(create=0), NULL -> 0; lock; read used; unlock. */
 size_t storage_used(Storage *s, const char *user) {
     if(s == NULL || user == NULL) return 0;
     UserStore* us = get_store(s, user, 0);

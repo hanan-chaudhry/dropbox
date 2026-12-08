@@ -1,0 +1,162 @@
+# Dropbox-Clone File Storage Server
+
+Multi-threaded file storage server in C (POSIX threads and sockets). Clients sign up, log in, then upload, download, delete and list files over a text protocol. Each user has a 1 MB quota.
+
+## 1. Requirements
+
+- Linux, `gcc` with `-std=c11` and ThreadSanitizer support, GNU `make`
+- `valgrind` (for `make valgrind`)
+- `bash`, `cmp`, `timeout`, `head`, `tr`, `awk`, `find`. The test scripts use bash's `/dev/tcp`, so they will not run under `sh`/`dash`.
+- Optional: `nc` for manual tests
+
+## 2. Layout
+
+```
+Makefile
+README.md
+report.pdf
+include/   headers (common.h holds every limit and constant)
+src/       server, session, queues, task, worker, storage, users, net
+client/    client.c   (builds to bin/client)
+tests/     00_smoke.sh ... 06_shutdown.sh, run_all.sh
+```
+
+Build output goes to `bin/` and `obj/`. The server writes user files to `storage/<user>/<file>` in its working directory.
+
+## 3. Build
+
+```
+make            # builds bin/server and bin/client, with -Wall -Wextra -Werror
+make tsan       # same, with -fsanitize=thread  (bin/server_tsan)
+make clean      # removes objects, binaries and storage/
+```
+`[VERIFY: target names and output paths match the Makefile]`
+
+Compiler flags: `-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread`. The build has to produce no warnings.
+
+The client binary is `bin/client`, because a file named `client` cannot sit next to the required `client/` directory. `[VERIFY: a phony `client` target builds it]`
+
+## 4. Run the server
+
+```
+./bin/server <port> <client_threads> <worker_threads>
+```
+
+Example: `./bin/server 5555 4 2`
+
+- `port`: 1-65535
+- `client_threads`: 1-256, the threads that own sessions
+- `worker_threads`: 1-256, the threads that do file work
+
+The server prints `listening on port N` when it is ready. Stop it with Ctrl-C (SIGINT). It stops accepting, finishes or aborts the sessions, joins every thread, frees everything and exits with code 0.
+
+Files are stored under `./storage/` relative to the directory the server is started in. At startup the server rebuilds its metadata and quota usage from that directory. Accounts are kept in memory only, so after a restart users must sign up again while their files remain.
+
+## 5. Protocol
+
+One text line per command, ending in `\n`. Commands are case-sensitive and use single spaces.
+
+| Command | Success | Errors |
+|---|---|---|
+| `SIGNUP <user> <password>` | `OK signed up` | `ERR EXISTS`, `ERR FULL` |
+| `LOGIN <user> <password>` | `OK logged in` | `ERR AUTH` |
+| `UPLOAD <filename> <size>` + `<size>` raw bytes | `OK uploaded` | `ERR QUOTA`, `ERR EXISTS`, `ERR SIZE` |
+| `DOWNLOAD <filename>` | `OK <size>` + exactly `<size>` bytes | `ERR NOTFOUND` |
+| `DELETE <filename>` | `OK deleted` | `ERR NOTFOUND` |
+| `LIST` | `OK <n>` + `n` lines `<filename> <size>` | |
+| `QUIT` | `OK bye`, then the server closes | |
+
+Other replies:
+- A known command that needs login, sent before login: `ERR NOAUTH`
+- An unknown command, wrong argument count, illegal filename or malformed line: `ERR BADCMD`
+- An internal failure: `ERR INTERNAL`
+
+Limits (all in `include/common.h`):
+- Quota 1 MB per user, file size 1 to 256 KB
+- Filenames: at most 63 characters from `A-Za-z0-9._-` (no `/`, no `..`)
+- Usernames: 3 to 31 letters or digits
+- Request lines: at most `MAX_LINE_LEN` bytes
+
+Behaviour worth knowing:
+- Uploads never overwrite. A name that already exists gives `ERR EXISTS`.
+- A bad upload size (`0`, over 256 KB, not a number) gives `ERR SIZE` and the server closes the connection.
+- A bad filename after a valid size still consumes the payload, replies `ERR BADCMD` and keeps the session.
+- `SIGNUP`/`LOGIN` while already logged in give `ERR BADCMD`.
+
+`UPLOAD <filename> <size>` is an assumed syntax (not fixed by the manual).
+
+## 6. Client
+
+```
+./bin/client <host> <port>
+```
+The client reads commands from stdin and prints each reply. `[VERIFY: write this section from the final client.c]`
+
+- `UPLOAD`: reads the local file, sends its size and bytes. `[VERIFY: exact stdin syntax, e.g. how the local path and remote name are given]`
+- `DOWNLOAD`: saves the received bytes to a local file. `[VERIFY: where, and under what name]`
+
+Manual test without the client:
+```
+./bin/server 5555 4 2 &
+printf 'SIGNUP bob pw12345\nLOGIN bob pw12345\nLIST\nQUIT\n' | nc -q1 localhost 5555
+kill -INT %1; wait
+```
+(Use `nc -N` if your `nc` has no `-q`.)
+
+## 7. Tests
+
+Run everything from the project root, after `make`:
+
+```
+make test       # all tests, plain build
+make tsan       # builds the TSan server; tests run against it with tests/run_all.sh tsan
+make valgrind   # tests against the server under Valgrind
+make demo       # prints both summaries (TSan and Valgrind)
+```
+`[VERIFY: replace with the real target behaviour once run_all.sh and the Makefile exist]`
+
+Each test script starts its own server on its own port, runs checks, shuts the server down with SIGINT and prints `PASS`/`FAIL` lines and a final summary. Each exits non-zero on any failure.
+
+| Script | Port | What it checks |
+|---|---|---|
+| `00_smoke.sh` | 5599 | start-up, basic protocol, upload vs disk, `../x`, SIGINT with an idle client |
+| `01_single_client.sh` | 5601 | all operations by one client; every reply and download compared with `cmp`; payload that looks like commands; exactly 256 KB; disk agrees |
+| `02_many_clients.sh` | 5602 | at least 10 clients at once, each with its own user and the same file names; no cross-delivery |
+| `03_same_user.sh` | 5603 | at least 5 sessions of one user hammering the same names; LIST, disk and quota must agree |
+| `04_quota_race.sh` | 5604 | uploads released at the same instant; exactly the uploads that fit succeed |
+| `05_bad_input.sh` | 5605 | `../x`, bad sizes, long lines, NUL bytes, before login, mid-upload disconnects, stalled upload |
+| `06_shutdown.sh` | 5606 | SIGINT while idle, stalled, under load, with a full client queue; restart on the same port |
+
+Environment variables such as `PORT`, `SRV` (for example a Valgrind wrapper) and the timeouts are described at the top of each script. Under TSan or Valgrind, raise the timeouts, e.g. `TO=60 XT=60`.
+
+**Warning:** the tests delete `./storage/` in the current directory at start. Do not run them in a directory whose `storage/` you want to keep.
+
+### Sanitizer commands, by hand
+
+```
+F="-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude"
+SRC="src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c"
+
+gcc $F -fsanitize=thread $SRC -o bin/server_tsan
+SRV=./bin/server_tsan TSAN_OPTIONS="exitcode=66" tests/02_many_clients.sh
+
+SRV="valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --track-fds=yes --error-exitcode=99 --log-file=vg.log ./bin/server" tests/02_many_clients.sh
+```
+
+Expected: no TSan reports, `All heap blocks were freed -- no leaks are possible`, and `FILE DESCRIPTORS: 3 open (3 std)`. `[VERIFY: results from the real runs]`
+
+Unit tests for single modules (queue, net, task, pqueue, users, storage, worker, session) are in `tests/*_test.c`, built as in `report.pdf` section 7. `[VERIFY: or add them to make test]`
+
+## 8. Design in one paragraph
+
+The main thread only calls `accept()` and pushes sockets into a bounded Client Queue. Client threads pop sockets, own the session, build a `Task` and push it into a bounded priority Task Queue, then wait on the task's own condvar. Worker threads take locks, check quota, do the file I/O, update metadata and complete the task. Details, the lock order and the shutdown order are in `report.pdf`.
+
+## 9. Assumptions and known limitations
+
+- `UPLOAD <filename> <size>` syntax assumed. Client binary is `bin/client`.
+- Passwords are stored in plaintext in memory and never logged. Accounts are lost on restart. Files persist.
+- A stalled client holds a client thread for up to `SESSION_IO_TIMEOUT_S` seconds, and shutdown waits for it. `[VERIFY: value and measured time]`
+- When the Client Queue is full, `accept` blocks, so SIGINT may be delayed. `[VERIFY: test 06 scenario Q1]`
+- After a bad upload size or an over-long line the server closes with unread data, which may reset the connection before the last error line arrives.
+- Worst-case disk use is `MAX_USERS` x quota.
+- Full list: `report.pdf` section 8.

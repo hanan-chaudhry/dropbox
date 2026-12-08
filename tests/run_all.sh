@@ -61,3 +61,5 @@ gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -fsanitize=thread -p
 gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -fsanitize=address -pthread -Iinclude tests/session_test.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c -o session_test_asan && timeout 120 ./session_test_asan
 
 valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --track-fds=yes ./session_test
+
+gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c -o bin/server
