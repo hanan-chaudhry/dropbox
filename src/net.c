@@ -65,6 +65,7 @@ int send_all(int fd, const void *buf, size_t len) {
     size_t sent = 0;
     while(sent < len) {
         ssize_t st = send(fd, b + sent, len - sent, MSG_NOSIGNAL);
+        if(st == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if(st == -1 && errno != EINTR) {
             perror("send_all");
             return -1;
@@ -105,16 +106,18 @@ int send_all(int fd, const void *buf, size_t len) {
 /* ------------------------------------------------------------------ */
 int recv_line(int fd, char *buf, size_t cap) {
     if(buf == NULL || cap < 1) {
-        return -2;
+        return -1;
     }
     char c;
     size_t i = 0;
     size_t got = 0;
     while (got < cap) {
         ssize_t st = recv(fd, &c, 1, 0);
-        if((st == -1 && errno != EINTR)) {
+        // if(st == -1 && errno == EAGAIN) continue;
+        if (st < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) perror("recv_line");
             buf[i] = '\0';
-            perror("recv_line");
             return -1;
         }
         if(st == 0) {
@@ -122,8 +125,7 @@ int recv_line(int fd, char *buf, size_t cap) {
             return -1;
         }
         if(st >= 0) got += st;
-        if(c == '\r') continue;
-        else if(c == '\n') {
+        if(c == '\n') {
             buf[i] = '\0';
             return 0;
         } 
