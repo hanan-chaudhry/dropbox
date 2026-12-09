@@ -145,6 +145,10 @@ static int server_init(Server *s, int port, int nclients, int nworkers) {
         return -1;
     }
     g_stop_wr = s->stop_pipe[1];
+    /* Install handlers before the listener or any thread exists: the port
+     * becomes connectable inside server_init, so a SIGINT sent right after
+     * startup must already reach the stop pipe. */
+    if (install_signals() != 0) return -1;
     s->wctx.tasks   = &s->task_q;
     s->wctx.storage = &s->storage;
     s->sctx.clients = &s->client_q;
@@ -275,9 +279,6 @@ int main(int argc, char **argv) {
     }
     int rc = 0;
     if (server_init(s, port, nclients, nworkers) != 0) {
-        rc = 1;
-    } 
-    else if (install_signals() != 0) {
         rc = 1;
     } 
     else {

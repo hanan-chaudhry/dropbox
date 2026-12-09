@@ -18,7 +18,7 @@ void users_destroy(UserTable *t) {
 }
 static int valid_username(const char* username) {
     size_t s = strlen(username);
-    if(s < MIN_USERNAME_LEN || s > MAX_USERNAME_LEN) return 0;
+    if(s < MIN_USERNAME_LEN || s >= MAX_USERNAME_LEN) return 0;
     for(size_t i = 0; username[i] != '\0';i++) {
         if(!isalnum((unsigned char)username[i])) return 0;
     }

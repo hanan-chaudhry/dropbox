@@ -1,2 +1,8 @@
 bin
 storage
+obj
+obj_tsan
+obj_asan
+session_test_dir
+worker_test_dir
+storage_test_dir

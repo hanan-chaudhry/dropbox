@@ -30,7 +30,11 @@ talk() {
 
 rm -rf storage
 $SRV $PORT 4 2 & PID=$!
-sleep 0.5
+for i in $(seq 100); do
+    (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && { exec 3>&-; break; }
+    kill -0 $PID 2>/dev/null || break
+    sleep 0.1
+done
 kill -0 $PID 2>/dev/null || { echo "FAIL server did not start"; PID=""; exit 1; }
 
 # 1. signup / login / list / quit

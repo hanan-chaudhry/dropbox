@@ -44,7 +44,7 @@ static int valid_username(const char* username) {
         return 0;
     }
     size_t s = strlen(username);
-    if(s < MIN_USERNAME_LEN || s > MAX_USERNAME_LEN) return 0;
+    if(s < MIN_USERNAME_LEN || s >= MAX_USERNAME_LEN) return 0;
     for(size_t i = 0; username[i] != '\0';i++) {
         if(!isalnum((unsigned char)username[i])) return 0;
     }
@@ -289,11 +289,10 @@ TaskStatus storage_upload(Storage *s, const char *user, const char *file,
         goto jump;
     }
     us = get_store(s, user, 0);
-    pthread_mutex_lock(&us->lock);
     if(us == NULL) {
-        pthread_mutex_unlock(&us->lock);
         return ST_IOERR;
     }
+    pthread_mutex_lock(&us->lock);
     idx = find_file(us, file);
     if(idx == -1) {
         pthread_mutex_unlock(&us->lock);
@@ -378,7 +377,11 @@ TaskStatus storage_delete(Storage *s, const char *user, const char *file) {
         pthread_mutex_unlock(&us->lock);
         return ST_IOERR;
     }
-    unlink(path);
+    rc = unlink(path);
+    if(rc == -1 && errno != ENOENT) {
+        pthread_mutex_unlock(&us->lock);
+        return ST_IOERR;
+    }
     us->used -= us->files[idx].size;
     rc = remove_entry(us, idx);
     if (rc == -1) {

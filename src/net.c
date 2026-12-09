@@ -13,12 +13,11 @@ int recv_all(int fd, void *buf, size_t len) {
     size_t got = 0;
     while(got < len) {
         ssize_t st = recv(fd, b + got, len - got, 0);
-        if(st == -1 && errno == EINTR) continue;
-        else if (st == -1 && errno != EPIPE && errno != ECONNRESET && errno != EAGAIN && errno != EWOULDBLOCK) {
-            perror("recv_all");
+        if(st < 0) {
+            if(errno == EINTR) continue;
             return -1;
         }
-        else if (st == 0) {
+        if (st == 0) {
             return -1;
         }
         got += st;
@@ -35,7 +34,7 @@ int send_all(int fd, const void *buf, size_t len) {
         ssize_t st = send(fd, b + sent, len - sent, MSG_NOSIGNAL);
         if (st < 0) {
             if (errno == EINTR) continue;
-            if (st == -1 && errno != EPIPE && errno != ECONNRESET && errno != EAGAIN && errno != EWOULDBLOCK) perror("recv_line");
+            if (st == -1 && errno != EPIPE && errno != ECONNRESET && errno != EAGAIN && errno != EWOULDBLOCK) perror("send_all");
             return -1;
         }
         else if (st == 0) return -1;
@@ -52,7 +51,6 @@ int recv_line(int fd, char *buf, size_t cap) {
     size_t got = 0;
     while (got < cap) {
         ssize_t st = recv(fd, &c, 1, 0);
-        // if(st == -1 && errno == EAGAIN) continue;
         if (st < 0) {
             if (errno == EINTR) continue;
             if (st == -1 && errno != EPIPE && errno != ECONNRESET && errno != EAGAIN && errno != EWOULDBLOCK) perror("recv_line");
@@ -74,7 +72,7 @@ int recv_line(int fd, char *buf, size_t cap) {
         }
         buf[i++] = c;
     }
-    return -1;
+    return -2;
 }
 int wait_readable(int fd, int stop_fd) {
     int nfds = 2;

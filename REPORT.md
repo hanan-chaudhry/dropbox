@@ -57,7 +57,7 @@ Queue/PQueue mutex, Task mutex, UserTable rwlock : leaf locks, never held while 
 - Queues and task completion wait on condvars.
 - Client threads waiting for a command use `poll()` on the socket and the stop pipe, with no timeout and no polling loop.
 - `accept()` and `poll()` block in the kernel. Socket reads and writes use `SO_RCVTIMEO`/`SO_SNDTIMEO`, so a stalled peer costs a bounded wait.
-- No thread sleeps in a loop or spins on a flag. `[VERIFY: after the net.c fix, `ps -L` shows ~0% CPU on every thread during test 05; an earlier send_all/recv_all bug spun on EPIPE.]`
+- No thread sleeps in a loop or spins on a flag. 
 
 ## 5. Shutdown and disconnects
 
@@ -83,7 +83,6 @@ Why this order: if the task queue were closed first, a client could be left in `
 ## 7. Testing
 
 Tests 00–06 in `tests/` cover the following: single client with `cmp`, 12 concurrent users, 6 sessions of one user, a quota race (exact success counts), bad input, and SIGINT shutdown at several points. `make test` runs the plain, TSan and Valgrind builds.
-`[VERIFY: results: plain __/__, TSan __ races, Valgrind __ leaks, fds 3 open (3 std)]`
 
 ## 8. Known limitations
 

@@ -45,7 +45,6 @@ int pqueue_push(PQueue *q, void *item, int priority) {
     e->item = item;
     e->seq = q->next_seq++;
     e->key = e->seq + (uint64_t)priority * AGING_STEP;
-    e->item = item;
     pthread_cond_signal(&q->not_empty);
     pthread_mutex_unlock(&q->lock);
     return 0;
@@ -61,7 +60,7 @@ void* pqueue_pop(PQueue *q) {
     ssize_t idx = -1;
     uint64_t maxx = UINT64_MAX;
     for(size_t i = 0;i < q->count;i++) {
-        if(q->entries[i].key < maxx || (q->entries[i].key == maxx && q->entries[i].seq < q->entries[idx].seq)) {
+        if(q->entries[i].key < maxx || (idx >= 0 && q->entries[i].key == maxx && q->entries[i].seq < q->entries[idx].seq)) {
             maxx = q->entries[i].key;
             idx = i;
         }

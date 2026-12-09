@@ -227,8 +227,10 @@ static void test_recv_line_basic(void) {
     make_pair(sv);
     feed(sv[1], "hello\n", 6);
     expect_line(sv[0], "hello");
-    feed(sv[1], "hi\r\n", 4);                    /* telnet/nc style */
-    expect_line(sv[0], "hi");
+    /* Only '\n' terminates; a CR is ordinary data and stays in the line.
+     * The strict command parser therefore rejects "LIST\r" as ERR BADCMD. */
+    feed(sv[1], "hi\r\n", 4);
+    expect_line(sv[0], "hi\r");
     feed(sv[1], "\n", 1);                        /* empty line */
     expect_line(sv[0], "");
     close(sv[0]); close(sv[1]);

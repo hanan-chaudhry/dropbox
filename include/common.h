@@ -22,6 +22,29 @@
 #include<stdint.h>
 #include<pthread.h>
 
+/*
+ * Task 6 - Locking model and acquisition order.
+ *
+ * Every shared structure below owns exactly one lock:
+ *   UserTable.lock  (rwlock) users table: items[], count            (users.c)
+ *   Storage.lock    (rwlock) storage directory table: stores[], nstores
+ *   UserStore.lock  (mutex)  one user: used, reserved, nfiles, files[]
+ *   Task.lock       (mutex)  one task: status, result, result_len, done
+ *                            (paired with done_cv)
+ *   Queue.lock      (mutex)  client ring buffer (paired with not_empty/not_full)
+ *   PQueue.lock     (mutex)  task priority heap (paired with not_empty/not_full)
+ *
+ * If a code path ever has to hold more than one of these at a time, acquire
+ * them in this order:
+ *     UserTable.lock -> Storage.lock -> UserStore.lock -> Task.lock
+ * Today no path holds two of them at once: get_store() releases Storage.lock
+ * before its caller takes UserStore.lock, the worker calls storage_*() and
+ * only then task_complete() (which takes Task.lock), and Task.lock is only
+ * held for short field updates/waits. Queue.lock and PQueue.lock are leaf
+ * locks: they are never held while any of the locks above are acquired, and
+ * none of the locks above are held while they are acquired.
+ */
+
 typedef enum {
     USERS_OK = 0,
     USERS_EXISTS,

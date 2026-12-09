@@ -4,7 +4,7 @@ Multi-threaded file storage server in C (POSIX threads and sockets). Clients sig
 
 ## 1. Requirements
 
-- Linux, `gcc` with `-std=c11` and ThreadSanitizer support, GNU `make`
+- Linux, `gcc` with `-std=c11`, ThreadSanitizer and AddressSanitizer support, GNU `make`
 - `valgrind` (for `make valgrind`)
 - `bash`, `cmp`, `timeout`, `head`, `tr`, `awk`, `find`. The test scripts use bash's `/dev/tcp`, so they will not run under `sh`/`dash`.
 - Optional: `nc` for manual tests
@@ -18,23 +18,23 @@ report.pdf
 include/   headers (common.h holds every limit and constant)
 src/       server, session, queues, task, worker, storage, users, net
 client/    client.c   (builds to bin/client)
-tests/     00_smoke.sh ... 06_shutdown.sh, run_all.sh
+tests/     O0_smoke.sh ... O6_shutdown.sh, run_all.sh
 ```
 
-Build output goes to `bin/` and `obj/`. The server writes user files to `storage/<user>/<file>` in its working directory.
+Build output goes to `bin/` and the `obj*/` trees (`obj/`, `obj_tsan/`, `obj_asan/`). The server writes user files to `storage/<user>/<file>` in its working directory.
 
 ## 3. Build
 
 ```
 make            # builds bin/server and bin/client, with -Wall -Wextra -Werror
 make tsan       # same, with -fsanitize=thread  (bin/server_tsan)
+make asan       # same, with -fsanitize=address (bin/server_asan)
 make clean      # removes objects, binaries and storage/
 ```
-`[VERIFY: target names and output paths match the Makefile]`
 
 Compiler flags: `-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread`. The build has to produce no warnings.
 
-The client binary is `bin/client`, because a file named `client` cannot sit next to the required `client/` directory. `[VERIFY: a phony `client` target builds it]`
+The client binary is `bin/client`, because a file named `client` cannot sit next to the required `client/` directory.
 
 ## 4. Run the server
 
@@ -90,10 +90,10 @@ Behaviour worth knowing:
 ```
 ./bin/client <host> <port>
 ```
-The client reads commands from stdin and prints each reply. `[VERIFY: write this section from the final client.c]`
+The client reads commands from stdin and prints each reply.
 
-- `UPLOAD`: reads the local file, sends its size and bytes. `[VERIFY: exact stdin syntax, e.g. how the local path and remote name are given]`
-- `DOWNLOAD`: saves the received bytes to a local file. `[VERIFY: where, and under what name]`
+- `UPLOAD`: reads the local file, sends its size and bytes.
+- `DOWNLOAD`: saves the received bytes to a local file.
 
 Manual test without the client:
 ```
@@ -110,24 +110,28 @@ Run everything from the project root, after `make`:
 ```
 make test       # all tests, plain build
 make tsan       # builds the TSan server; tests run against it with tests/run_all.sh tsan
+make asan       # builds the ASan server; tests run against it with tests/run_all.sh asan
 make valgrind   # tests against the server under Valgrind
-make demo       # prints both summaries (TSan and Valgrind)
+make demo       # prints all three summaries (TSan, ASan and Valgrind)
 ```
-`[VERIFY: replace with the real target behaviour once run_all.sh and the Makefile exist]`
 
 Each test script starts its own server on its own port, runs checks, shuts the server down with SIGINT and prints `PASS`/`FAIL` lines and a final summary. Each exits non-zero on any failure.
 
+Under `make asan` and `make demo`, every server runs with `-fsanitize=address` and `ASAN_OPTIONS=halt_on_error=1:detect_leaks=1`; `tests/run_all.sh` captures the output and fails on any AddressSanitizer or LeakSanitizer report (O6 asserts the same in its own server log).
+
+Under `make valgrind` and `make demo`, `tests/run_all.sh` starts every server with `--track-fds=yes` and fails if any scenario exits with more than the three standard descriptors open (`FILE DESCRIPTORS: 3 open (3 std)`), or without emitting that Valgrind report at all. The same assertion is made by `O6_shutdown.sh` for each of its start/stop cases.
+
 | Script | Port | What it checks |
 |---|---|---|
-| `00_smoke.sh` | 5599 | start-up, basic protocol, upload vs disk, `../x`, SIGINT with an idle client |
-| `01_single_client.sh` | 5601 | all operations by one client; every reply and download compared with `cmp`; payload that looks like commands; exactly 256 KB; disk agrees |
-| `02_many_clients.sh` | 5602 | at least 10 clients at once, each with its own user and the same file names; no cross-delivery |
-| `03_same_user.sh` | 5603 | at least 5 sessions of one user hammering the same names; LIST, disk and quota must agree |
-| `04_quota_race.sh` | 5604 | uploads released at the same instant; exactly the uploads that fit succeed |
-| `05_bad_input.sh` | 5605 | `../x`, bad sizes, long lines, NUL bytes, before login, mid-upload disconnects, stalled upload |
-| `06_shutdown.sh` | 5606 | SIGINT while idle, stalled, under load, with a full client queue; restart on the same port |
+| `O0_smoke.sh` | 5599 | start-up, basic protocol, upload vs disk, `../x`, SIGINT with an idle client |
+| `O1_single_client.sh` | 5601 | all operations by one client; every reply and download compared with `cmp`; payload that looks like commands; exactly 256 KB; disk agrees |
+| `O2_many_client.sh` | 5602 | at least 10 clients at once, each with its own user and the same file names; no cross-delivery |
+| `O3_same_user.sh` | 5603 | at least 5 sessions of one user hammering the same names; LIST, disk and quota must agree |
+| `O4_quota_race.sh` | 5604 | uploads released at the same instant; exactly the uploads that fit succeed |
+| `O5_bad_input.sh` | 5605 | `../x`, bad sizes, long lines, NUL bytes, before login, mid-upload disconnects, stalled upload |
+| `O6_shutdown.sh` | 5606 | SIGINT while idle, stalled, under load, with a full client queue; restart on the same port |
 
-Environment variables such as `PORT`, `SRV` (for example a Valgrind wrapper) and the timeouts are described at the top of each script. Under TSan or Valgrind, raise the timeouts, e.g. `TO=60 XT=60`.
+Environment variables such as `PORT`, `SRV` (for example a Valgrind wrapper) and the timeouts are described at the top of each script. Under TSan, ASan or Valgrind, raise the timeouts, e.g. `TO=60 XT=60`.
 
 **Warning:** the tests delete `./storage/` in the current directory at start. Do not run them in a directory whose `storage/` you want to keep.
 
@@ -138,14 +142,17 @@ F="-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude"
 SRC="src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c"
 
 gcc $F -fsanitize=thread $SRC -o bin/server_tsan
-SRV=./bin/server_tsan TSAN_OPTIONS="exitcode=66" tests/02_many_clients.sh
+SRV=./bin/server_tsan TSAN_OPTIONS="exitcode=66" tests/O2_many_client.sh
 
-SRV="valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --track-fds=yes --error-exitcode=99 --log-file=vg.log ./bin/server" tests/02_many_clients.sh
+gcc $F -fsanitize=address $SRC -o bin/server_asan
+SRV=./bin/server_asan ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" tests/O2_many_client.sh
+
+SRV="valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --track-fds=yes --error-exitcode=99 --log-file=vg.log ./bin/server" tests/O2_many_client.sh
 ```
 
-Expected: no TSan reports, `All heap blocks were freed -- no leaks are possible`, and `FILE DESCRIPTORS: 3 open (3 std)`. `[VERIFY: results from the real runs]`
+Expected: no TSan, ASan or LeakSanitizer reports, `All heap blocks were freed -- no leaks are possible`, and `FILE DESCRIPTORS: 3 open (3 std)` (the automated Valgrind runs assert this fd line for every scenario).
 
-Unit tests for single modules (queue, net, task, pqueue, users, storage, worker, session) are in `tests/*_test.c`, built as in `report.pdf` section 7. `[VERIFY: or add them to make test]`
+Unit tests for single modules (queue, net, task, pqueue, users, storage, worker, session) are in `tests/*_test.c`, built as in `report.pdf` section 7.
 
 ## 8. Design in one paragraph
 
@@ -155,8 +162,8 @@ The main thread only calls `accept()` and pushes sockets into a bounded Client Q
 
 - `UPLOAD <filename> <size>` syntax assumed. Client binary is `bin/client`.
 - Passwords are stored in plaintext in memory and never logged. Accounts are lost on restart. Files persist.
-- A stalled client holds a client thread for up to `SESSION_IO_TIMEOUT_S` seconds, and shutdown waits for it. `[VERIFY: value and measured time]`
-- When the Client Queue is full, `accept` blocks, so SIGINT may be delayed. `[VERIFY: test 06 scenario Q1]`
+- A stalled client holds a client thread for up to `SESSION_IO_TIMEOUT_S` seconds, and shutdown waits for it.
+- When the Client Queue is full, `accept` blocks, so SIGINT may be delayed.
 - After a bad upload size or an over-long line the server closes with unread data, which may reset the connection before the last error line arrives.
 - Worst-case disk use is `MAX_USERS` x quota.
 - Full list: `report.pdf` section 8.

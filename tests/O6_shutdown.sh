@@ -119,12 +119,21 @@ shutdown_check() {
     if stop_server "$2" "$3" "${4:-}"; then
         echo "info: $1: the server exited after $ELAPSED ms"
         check "$1: exit code 0" 0 "$EXIT_RC"
+        case "$SRV" in
+            *valgrind*)
+                local fds
+                fds=$(grep -o 'FILE DESCRIPTORS: [0-9][0-9]* open ([0-9][0-9]* std)' \
+                            "$TMP/srv.log" 2>/dev/null | tail -1 || true)
+                check "$1: closed all non-std fds" \
+                      "FILE DESCRIPTORS: 3 open (3 std)" "$fds"
+                ;;
+        esac
     else
         echo "FAIL $1: the server was still running ${3}s after SIG$2 (killed with -9)"
         fail=1
     fi
     check "$1: no sanitizer report, assert or crash in the server output" "" \
-          "$(grep -E 'ThreadSanitizer|AddressSanitizer|Assertion|Segmentation' "$TMP/srv.log" | head -3)"
+          "$(grep -E 'ThreadSanitizer|AddressSanitizer|LeakSanitizer|Assertion|Segmentation' "$TMP/srv.log" | head -3)"
 }
 
 # 0 or 1 = the server closed the connection (1 = cat saw a reset, normal when unread data was pending); 124 = left open

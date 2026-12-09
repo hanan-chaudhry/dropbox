@@ -295,8 +295,13 @@ int do_list(SessionCtx* ctx, int fd, int argc, const char* user) {
         task_destroy(t);
         return 1;
     }
+    if(t) {
+        st = send_line(fd, session_status_line(CMD_LIST, t->status));
+        task_destroy(t);
+        if(st == -1) return st;
+        return 0;
+    }
     send_line(fd, err);
-    task_destroy(t);
     return 0;
 }
 int session_run(int fd, SessionCtx* ctx) {
@@ -309,6 +314,10 @@ int session_run(int fd, SessionCtx* ctx) {
         if(rc < 1) return rc;
         char line[MAX_LINE_LEN + 1] = {0};
         rc = recv_line(fd, line, MAX_LINE_LEN);
+        if(rc == -2) {
+            send_line(fd, "ERR BADCMD");
+            return -1;
+        }
         if(rc == -1) return -1;
         char* argv[MAX_ARGS];
         int argc = split(line, argv, MAX_ARGS);
