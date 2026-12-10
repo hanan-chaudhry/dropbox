@@ -86,76 +86,35 @@ int base64_decode(const char *in,size_t in_len,unsigned char *out,size_t out_cap
     if (out_len == NULL) return -1;
     *out_len = 0;
     if (in_len == 0) return 0;
-    if (in == NULL || out == NULL) return -1;
-
-    /* Base64 length must be divisible by 4. */
-    if (in_len % 4 != 0)
-        return -1;
-
+    if (in == NULL || out == NULL || in_len % 4 != 0) return -1;
     size_t groups = in_len / 4;
-
-    /* Prevent overflow in groups * 3. */
-    if (groups > SIZE_MAX / 3)
-        return -1;
-
+    if (groups > SIZE_MAX / 3) return -1;
     size_t max_decoded = groups * 3;
-
-    /* Determine padding from the final quantum. */
     size_t padding = 0;
-
-    if (in[in_len - 1] == '=')
-        padding++;
-
-    if (in[in_len - 2] == '=')
-        padding++;
-
-    /* A group cannot have 3 or 4 padding characters. */
-    if (padding > 2)
-        return -1;
-
+    if (in[in_len - 1] == '=') padding++;
+    if (in[in_len - 2] == '=') padding++;
+    if (padding > 2) return -1;
     size_t required = max_decoded - padding;
-
-    /* The caller only has to provide room for the bytes actually produced. */
-    if (out_cap < required)
-        return -1;
-
+    if (out_cap < required) return -1;
     size_t output_pos = 0;
-
     for (size_t i = 0; i < groups; i++) {
         const char *quantum = in + (i * 4);
-
         size_t quantum_padding = 0;
-
-        if (i == groups - 1)
-            quantum_padding = padding;
-
-        /*
-         * Padding is allowed only in the final quantum.
-         */
+        if (i == groups - 1) quantum_padding = padding;
         if (i != groups - 1) {
             for (size_t j = 0; j < 4; j++) {
-                if (quantum[j] == '=')
-                    return -1;
+                if (quantum[j] == '=') return -1;
             }
         }
-
         unsigned char decoded[3];
-
-        if (decode_quantum(quantum,
-                           decoded,
-                           quantum_padding) != 0)
+        if (decode_quantum(quantum, decoded, quantum_padding) != 0)
             return -1;
-
         size_t bytes = 3 - quantum_padding;
-
         for (size_t j = 0; j < bytes; j++)
             out[output_pos++] = decoded[j];
     }
-
     if (output_pos != required)
         return -1;
-
     *out_len = output_pos;
-
     return 0;
 }
