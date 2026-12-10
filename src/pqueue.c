@@ -15,9 +15,30 @@ int pqueue_init(PQueue *q, size_t cap) {
     q->closed = 0;
     q->count = 0;
     q->next_seq = 0;
-    pthread_mutex_init(&q->lock, NULL);
-    pthread_cond_init(&q->not_empty, NULL);
-    pthread_cond_init(&q->not_full, NULL);
+    int rc = pthread_mutex_init(&q->lock, NULL);
+    if(rc != 0) {
+        free(q->entries);
+        q->entries = NULL;
+        errno = rc;
+        return -1;
+    }
+    rc = pthread_cond_init(&q->not_empty, NULL);
+    if(rc != 0) {
+        pthread_mutex_destroy(&q->lock);
+        free(q->entries);
+        q->entries = NULL;
+        errno = rc;
+        return -1;
+    }
+    rc = pthread_cond_init(&q->not_full, NULL);
+    if(rc != 0) {
+        pthread_cond_destroy(&q->not_empty);
+        pthread_mutex_destroy(&q->lock);
+        free(q->entries);
+        q->entries = NULL;
+        errno = rc;
+        return -1;
+    }
     return 0;
 }
 void pqueue_destroy(PQueue *q) {

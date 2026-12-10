@@ -8,7 +8,13 @@ int users_init(UserTable *t) {
     t->count = 0;
     t->items = calloc(MAX_USERS, sizeof(User));
     if(t->items == NULL) return -1;
-    pthread_rwlock_init(&t->lock, NULL);
+    int rc = pthread_rwlock_init(&t->lock, NULL);
+    if(rc != 0) {
+        free(t->items);
+        t->items = NULL;
+        errno = rc;
+        return -1;
+    }
     return 0;
 }
 void users_destroy(UserTable *t) {

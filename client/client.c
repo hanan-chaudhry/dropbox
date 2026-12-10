@@ -11,10 +11,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include "common.h"
+#include "base64.h"
 #include "net.h"
 
 #define CLIENT_TIMEOUT_S 30
-#define CHUNK 65536
+#define CLIENT_IO_CHUNK 4096
 
 enum { H_CONTINUE = 0, H_QUIT = 1, H_FATAL = -1 };
 
@@ -141,35 +142,52 @@ static int do_upload(int fd, const char *local, const char *remote) {
         return H_CONTINUE;
     }
     size_t size = (size_t)st.st_size;
+    size_t wire_len = base64_encoded_len(size);
+    unsigned char *raw = malloc(size);
+    char *encoded = malloc(wire_len);
+    if (raw == NULL || encoded == NULL) {
+        fprintf(stderr, "client: out of memory preparing '%s'\n", local);
+        free(raw);
+        free(encoded);
+        fclose(fp);
+        return H_CONTINUE;
+    }
+    if (fread(raw, 1, size, fp) != size) {
+        fprintf(stderr, "client: '%s' changed while reading; dropping the connection\n", local);
+        free(raw);
+        free(encoded);
+        fclose(fp);
+        return H_FATAL;
+    }
+    fclose(fp);
+    size_t encoded_len = 0;
+    if (wire_len == 0 ||
+        base64_encode(raw, size, encoded, wire_len, &encoded_len) != 0 ||
+        encoded_len != wire_len) {
+        fprintf(stderr, "client: failed to encode '%s'\n", local);
+        free(raw);
+        free(encoded);
+        return H_CONTINUE;
+    }
+    free(raw);
     char hdr[MAX_LINE_LEN + 32] = {0};
-    int hl = snprintf(hdr, sizeof hdr, "UPLOAD %s %zu\n", remote, size);
+    int hl = snprintf(hdr, sizeof hdr, "UPLOAD %s %zu base64\n", remote, wire_len);
     if (hl < 0 || (size_t)hl >= sizeof hdr) {
         fprintf(stderr, "client: UPLOAD header too long\n");
-        fclose(fp);
+        free(encoded);
         return H_CONTINUE;
     }
     if (send_all(fd, hdr, (size_t)hl) != 0) {
         fprintf(stderr, "client: connection lost while sending\n");
-        fclose(fp);
+        free(encoded);
         return H_FATAL;
     }
-    char buf[CHUNK] = {0};
-    size_t left = size;
-    while (left > 0) {
-        size_t want = left < sizeof buf ? left : sizeof buf;
-        if (fread(buf, 1, want, fp) != want) {
-            fprintf(stderr, "client: '%s' changed while reading; dropping the connection\n", local);
-            fclose(fp);
-            return H_FATAL;
-        }
-        if (send_all(fd, buf, want) != 0) {
-            fprintf(stderr, "client: connection lost during upload\n");
-            fclose(fp);
-            return H_FATAL;
-        }
-        left -= want;
+    if (send_all(fd, encoded, wire_len) != 0) {
+        fprintf(stderr, "client: connection lost during upload\n");
+        free(encoded);
+        return H_FATAL;
     }
-    fclose(fp);
+    free(encoded);
     char resp[MAX_LINE_LEN] = {0};
     if (read_reply(fd, resp, sizeof(resp)) != 0) return H_FATAL;
     print_reply(resp);
@@ -207,7 +225,7 @@ static int do_download(int fd, const char *remote, const char *local) {
         fprintf(stderr, "client: cannot create '%s': %s\n", tmp, strerror(errno));
         failed = 1;
     }
-    char buf[CHUNK] = {0};
+    char buf[CLIENT_IO_CHUNK] = {0};
     size_t left = size;
     while (left > 0) {
         size_t want = left < sizeof buf ? left : sizeof buf;

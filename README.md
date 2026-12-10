@@ -14,11 +14,11 @@ Multi-threaded file storage server in C (POSIX threads and sockets). Clients sig
 ```
 Makefile
 README.md
-report.pdf
-include/   headers (common.h holds every limit and constant)
-src/       server, session, queues, task, worker, storage, users, net
+REPORT.md
+include/   headers (common.h holds every limit and constant; base64.h is the codec API)
+src/       server, session, queues, task, worker, storage, users, net, base64
 client/    client.c   (builds to bin/client)
-tests/     O0_smoke.sh ... O6_shutdown.sh, run_all.sh
+tests/     O0_smoke.sh ... O7_encoding.sh, run_all.sh
 ```
 
 Build output goes to `bin/` and the `obj*/` trees (`obj/`, `obj_tsan/`, `obj_asan/`). The server writes user files to `storage/<user>/<file>` in its working directory.
@@ -61,10 +61,21 @@ One text line per command, ending in `\n`. Commands are case-sensitive and use s
 | `SIGNUP <user> <password>` | `OK signed up` | `ERR EXISTS`, `ERR FULL` |
 | `LOGIN <user> <password>` | `OK logged in` | `ERR AUTH` |
 | `UPLOAD <filename> <size>` + `<size>` raw bytes | `OK uploaded` | `ERR QUOTA`, `ERR EXISTS`, `ERR SIZE` |
-| `DOWNLOAD <filename>` | `OK <size>` + exactly `<size>` bytes | `ERR NOTFOUND` |
+| `UPLOAD <filename> <wire_size> base64` + `<wire_size>` Base64 bytes | `OK uploaded` | `ERR QUOTA`, `ERR EXISTS`, `ERR SIZE`, `ERR BADCMD` |
+| `DOWNLOAD <filename>` | `OK <size>` + exactly `<size>` raw bytes | `ERR NOTFOUND` |
+| `DOWNLOAD <filename> base64` | `OK <wire_size>` + exactly `<wire_size>` Base64 bytes | `ERR NOTFOUND` |
 | `DELETE <filename>` | `OK deleted` | `ERR NOTFOUND` |
-| `LIST` | `OK <n>` + `n` lines `<filename> <size>` | |
+| `LIST` | `OK <n>` + `n` lines `<filename> <size>` (raw size) | |
 | `QUIT` | `OK bye`, then the server closes | |
+
+The raw protocol is the default and is unchanged. Adding the exact lowercase token `base64` makes the body Base64 (RFC 4648, with `=` padding, no whitespace or line breaks) and makes the declared size the encoded wire length. Example:
+
+```
+LOGIN bob pw12345
+UPLOAD hello.txt 8 base64
+aGVsbG8=
+DOWNLOAD hello.txt base64
+```
 
 Other replies:
 - A known command that needs login, sent before login: `ERR NOAUTH`
@@ -72,16 +83,19 @@ Other replies:
 - An internal failure: `ERR INTERNAL`
 
 Limits (all in `include/common.h`):
-- Quota 1 MB per user, file size 1 to 256 KB
+- Quota 1 MB per user, raw file size 1 to 256 KB
+- Base64 wire size 1 to `MAX_WIRE_FILE_BYTES` (349528); the decoded size must still be 1 to 256 KB
 - Filenames: at most 63 characters from `A-Za-z0-9._-` (no `/`, no `..`)
 - Usernames: 3 to 31 letters or digits
 - Request lines: at most `MAX_LINE_LEN` bytes
 
 Behaviour worth knowing:
 - Uploads never overwrite. A name that already exists gives `ERR EXISTS`.
-- A bad upload size (`0`, over 256 KB, not a number) gives `ERR SIZE` and the server closes the connection.
+- A bad upload size (`0`, over the limit, not a number) gives `ERR SIZE` and the server closes the connection.
+- A bad Base64 payload consumes its declared wire size, replies `ERR BADCMD` and keeps the session. A payload that decodes to more than 256 KB gives `ERR SIZE` and closes.
 - A bad filename after a valid size still consumes the payload, replies `ERR BADCMD` and keeps the session.
 - `SIGNUP`/`LOGIN` while already logged in give `ERR BADCMD`.
+- `LIST` and raw downloads always use raw byte sizes; only the redirected body is encoded in Base64 mode.
 
 `UPLOAD <filename> <size>` is an assumed syntax (not fixed by the manual).
 
@@ -92,8 +106,8 @@ Behaviour worth knowing:
 ```
 The client reads commands from stdin and prints each reply.
 
-- `UPLOAD`: reads the local file, sends its size and bytes.
-- `DOWNLOAD`: saves the received bytes to a local file.
+- `UPLOAD`: reads the local file, Base64-encodes it, and sends the encoded size and bytes.
+- `DOWNLOAD`: requests Base64, decodes the reply, and saves the original bytes to a local file (atomically via a temporary `.part.<pid>` file and `rename`).
 
 Manual test without the client:
 ```
@@ -117,7 +131,9 @@ make demo       # prints all three summaries (TSan, ASan and Valgrind)
 
 Each test script starts its own server on its own port, runs checks, shuts the server down with SIGINT and prints `PASS`/`FAIL` lines and a final summary. Each exits non-zero on any failure.
 
-Under `make asan` and `make demo`, every server runs with `-fsanitize=address` and `ASAN_OPTIONS=halt_on_error=1:detect_leaks=1`; `tests/run_all.sh` captures the output and fails on any AddressSanitizer or LeakSanitizer report (O6 asserts the same in its own server log).
+On kernels where TSan aborts at startup with `FATAL: ThreadSanitizer: unexpected memory mapping`, `tests/run_all.sh` automatically runs TSan binaries with ASLR disabled via `setarch $(uname -m) -R` (falling back to a plain command if `setarch` is unavailable).
+
+Under `make asan` and `make demo`, every server runs with `-fsanitize=address` and `ASAN_OPTIONS=halt_on_error=1:detect_leaks=1`; `tests/run_all.sh` captures the output and fails on any AddressSanitizer or LeakSanitizer report (O6 asserts the same in its own server log; O7 leaves its output on the console for the same check).
 
 Under `make valgrind` and `make demo`, `tests/run_all.sh` starts every server with `--track-fds=yes` and fails if any scenario exits with more than the three standard descriptors open (`FILE DESCRIPTORS: 3 open (3 std)`), or without emitting that Valgrind report at all. The same assertion is made by `O6_shutdown.sh` for each of its start/stop cases.
 
@@ -130,6 +146,7 @@ Under `make valgrind` and `make demo`, `tests/run_all.sh` starts every server wi
 | `O4_quota_race.sh` | 5604 | uploads released at the same instant; exactly the uploads that fit succeed |
 | `O5_bad_input.sh` | 5605 | `../x`, bad sizes, long lines, NUL bytes, before login, mid-upload disconnects, stalled upload |
 | `O6_shutdown.sh` | 5606 | SIGINT while idle, stalled, under load, with a full client queue; restart on the same port |
+| `O7_encoding.sh` | 5607 | raw fallback; Base64 upload/download; `LIST` raw size; invalid Base64 continues; decoded oversize closes; maximum 256 KB file; NUL round trip; cleanup and SIGINT |
 
 Environment variables such as `PORT`, `SRV` (for example a Valgrind wrapper) and the timeouts are described at the top of each script. Under TSan, ASan or Valgrind, raise the timeouts, e.g. `TO=60 XT=60`.
 
@@ -139,10 +156,10 @@ Environment variables such as `PORT`, `SRV` (for example a Valgrind wrapper) and
 
 ```
 F="-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O0 -pthread -Iinclude"
-SRC="src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c"
+SRC="src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c src/base64.c"
 
 gcc $F -fsanitize=thread $SRC -o bin/server_tsan
-SRV=./bin/server_tsan TSAN_OPTIONS="exitcode=66" tests/O2_many_client.sh
+SRV="setarch $(uname -m) -R ./bin/server_tsan" TSAN_OPTIONS="exitcode=66" tests/O2_many_client.sh
 
 gcc $F -fsanitize=address $SRC -o bin/server_asan
 SRV=./bin/server_asan ASAN_OPTIONS="halt_on_error=1:detect_leaks=1" tests/O2_many_client.sh
@@ -152,11 +169,11 @@ SRV="valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=al
 
 Expected: no TSan, ASan or LeakSanitizer reports, `All heap blocks were freed -- no leaks are possible`, and `FILE DESCRIPTORS: 3 open (3 std)` (the automated Valgrind runs assert this fd line for every scenario).
 
-Unit tests for single modules (queue, net, task, pqueue, users, storage, worker, session) are in `tests/*_test.c`, built as in `report.pdf` section 7.
+Unit tests for single modules (base64, queue, net, task, pqueue, users, storage, worker, session) are in `tests/*_test.c` and are built and run by `make test` / `tests/run_all.sh`.
 
 ## 8. Design in one paragraph
 
-The main thread only calls `accept()` and pushes sockets into a bounded Client Queue. Client threads pop sockets, own the session, build a `Task` and push it into a bounded priority Task Queue, then wait on the task's own condvar. Worker threads take locks, check quota, do the file I/O, update metadata and complete the task. Details, the lock order and the shutdown order are in `report.pdf`.
+The main thread only calls `accept()` and pushes sockets into a bounded Client Queue. Client threads pop sockets, own the session, build a `Task` and push it into a bounded priority Task Queue, then wait on the task's own condvar. Worker threads take locks, check quota, do the file I/O, update metadata and complete the task. Details, the lock order and the shutdown order are in `REPORT.md`.
 
 ## 9. Assumptions and known limitations
 
@@ -166,4 +183,4 @@ The main thread only calls `accept()` and pushes sockets into a bounded Client Q
 - When the Client Queue is full, `accept` blocks, so SIGINT may be delayed.
 - After a bad upload size or an over-long line the server closes with unread data, which may reset the connection before the last error line arrives.
 - Worst-case disk use is `MAX_USERS` x quota.
-- Full list: `report.pdf` section 8.
+- Full list: `REPORT.md` section 8.

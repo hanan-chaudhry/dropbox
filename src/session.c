@@ -1,4 +1,5 @@
 #include "session.h"
+#include "base64.h"
 #include"pqueue.h"
 #include<ctype.h>
 #include<errno.h>
@@ -171,17 +172,28 @@ int do_login(SessionCtx* ctx,int fd,int argc,char* argv[],char* user_out,int* lo
 }
 int do_upload(SessionCtx* ctx,int fd,const char* user,int argc,char* argv[]) {
     int st;
-    if(argc != 3) {
+    int use_base64 = 0;
+
+    if(argc == 3) {
+        use_base64 = 0;
+    }
+    else if(argc == 4 && strcmp(argv[3], "base64") == 0) {
+        use_base64 = 1;
+    }
+    else {
         st = send_line(fd, "ERR BADCMD");
         if(st == -1) return st;
         return 0;
-    } 
+    }
+
     size_t s;
+    size_t max_wire = use_base64 ? MAX_WIRE_FILE_BYTES : MAX_FILE_BYTES;
     st = parse_size(argv[2], &s);
-    if(st == -1 || s == 0 || s > MAX_FILE_BYTES) {
-        st = send_line(fd, "ERR SIZE");
+    if(st == -1 || s == 0 || s > max_wire) {
+        send_line(fd, "ERR SIZE");
         return -1;
-    } 
+    }
+
     char* buf = malloc(s + 1);
     if(buf == NULL) {
         send_line(fd, "ERR INTERNAL");
@@ -193,51 +205,126 @@ int do_upload(SessionCtx* ctx,int fd,const char* user,int argc,char* argv[]) {
         return -1;
     }
     buf[s] = '\0';
-    char* err = "";
-    Task* t = run_task(ctx, CMD_UPLOAD, user, argv[1],buf, s,(const char**) &err);
+
+    char* payload = buf;
+    size_t payload_len = s;
+
+    if(use_base64) {
+        size_t cap = (s / 4) * 3;
+        if(cap > MAX_FILE_BYTES + 2) cap = MAX_FILE_BYTES + 2;
+        unsigned char* decoded = malloc(cap == 0 ? 1 : cap);
+        if(decoded == NULL) {
+            free(buf);
+            send_line(fd, "ERR INTERNAL");
+            return -1;
+        }
+        size_t decoded_len = 0;
+        if(base64_decode(buf, s, decoded, cap, &decoded_len) != 0) {
+            free(buf);
+            free(decoded);
+            st = send_line(fd, "ERR BADCMD");
+            if(st == -1) return st;
+            return 0;
+        }
+        if(decoded_len == 0 || decoded_len > MAX_FILE_BYTES) {
+            free(buf);
+            free(decoded);
+            send_line(fd, "ERR SIZE");
+            return -1;
+        }
+        free(buf);
+        payload = (char*)decoded;
+        payload_len = decoded_len;
+    }
+
+    const char* err = "";
+    Task* t = run_task(ctx, CMD_UPLOAD, user, argv[1], payload, payload_len, &err);
     if(t == NULL) {
         st = send_line(fd, err);
+        if(st == -1) return st;
         return 0;
     }
-    send_line(fd, session_status_line(CMD_UPLOAD, t->status));
+    st = send_line(fd, session_status_line(CMD_UPLOAD, t->status));
     task_destroy(t);
+    if(st == -1) return st;
     return 1;
 }
 int do_download(SessionCtx* ctx,int fd,const char* user,int argc,char* argv[]) {
     int st;
-    if(argc != 2) {
+    int use_base64 = 0;
+
+    if(argc == 2) {
+        use_base64 = 0;
+    }
+    else if(argc == 3 && strcmp(argv[2], "base64") == 0) {
+        use_base64 = 1;
+    }
+    else {
         st = send_line(fd, "ERR BADCMD");
         if(st == -1) return st;
         return 0;
     }
-    char* err = "";
-    Task* t = run_task(ctx, CMD_DOWNLOAD, user, argv[1], NULL, 0, (const char**)&err);
+
+    const char* err = "";
+    Task* t = run_task(ctx, CMD_DOWNLOAD, user, argv[1], NULL, 0, &err);
     if(t && t->status == ST_OK) {
         if(t->result == NULL) {
-            st = send_line(fd, "ERR INTERNAL");
+            send_line(fd, "ERR INTERNAL");
             task_destroy(t);
             return -1;
         }
+
+        char* encoded = NULL;
+        size_t reply_len = t->result_len;
+
+        if(use_base64) {
+            reply_len = base64_encoded_len(t->result_len);
+            if(reply_len == 0) {
+                send_line(fd, "ERR INTERNAL");
+                task_destroy(t);
+                return -1;
+            }
+            encoded = malloc(reply_len);
+            if(encoded == NULL) {
+                send_line(fd, "ERR INTERNAL");
+                task_destroy(t);
+                return -1;
+            }
+            size_t encoded_len = 0;
+            if(base64_encode((const unsigned char*)t->result,
+                             t->result_len,
+                             encoded,
+                             reply_len,
+                             &encoded_len) != 0 ||
+               encoded_len != reply_len) {
+                free(encoded);
+                send_line(fd, "ERR INTERNAL");
+                task_destroy(t);
+                return -1;
+            }
+        }
+
         char hdr[32] = {0};
-        if (snprintf(hdr, sizeof(hdr), "OK %zu", t->result_len) < 1) {
-            st = send_line(fd, "ERR INTERNAL");
+        if (snprintf(hdr, sizeof(hdr), "OK %zu", reply_len) < 1) {
+            free(encoded);
+            send_line(fd, "ERR INTERNAL");
             task_destroy(t);
             return -1;
         }
         st = send_line(fd, hdr);
         if(st == -1) {
-            send_line(fd, "ERR INTERNAL");
+            free(encoded);
             task_destroy(t);
             return -1;
         } 
-        st = send_all(fd, t->result, t->result_len);
+        st = send_all(fd, use_base64 ? encoded : t->result, reply_len);
+        free(encoded);
         task_destroy(t);
-        if(st == -1)  return st;
+        if(st == -1) return st;
         return 1;
     }
     else if(!t) {
         send_line(fd, err);
-        task_destroy(t);
         return 0;
     }
     st = send_line(fd, session_status_line(CMD_DOWNLOAD, t->status));

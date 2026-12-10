@@ -3,13 +3,17 @@
 #
 # Usage:  tests/run_all.sh [plain|tsan|asan|valgrind|demo]   (default: plain)
 #
-#   plain     unit tests (plain + ASan + Valgrind) and the O0..O6 integration
+#   plain     unit tests (plain + ASan + Valgrind) and the O0..O7 integration
 #             suite against ./bin/server
-#   tsan      unit tests and the O0..O6 integration suite under ThreadSanitizer
-#   asan      unit tests and the O0..O6 integration suite under AddressSanitizer
-#   valgrind  unit tests and the O0..O6 integration suite under Valgrind
-#   demo      the O0..O6 integration suite under TSan, then ASan, then Valgrind,
+#   tsan      unit tests and the O0..O7 integration suite under ThreadSanitizer
+#   asan      unit tests and the O0..O7 integration suite under AddressSanitizer
+#   valgrind  unit tests and the O0..O7 integration suite under Valgrind
+#   demo      the O0..O7 integration suite under TSan, then ASan, then Valgrind,
 #             printing a summary for each (this is what the report's demo shows)
+#
+# O7_encoding.sh covers opt-in Base64 upload/download together with the raw
+# protocol fallback, LIST size, invalid input, oversize, maximum-size and NUL
+# byte edge cases.
 #
 # Every unit test binary and server binary is written into bin/ so `make clean`
 # removes them. The script stops at the first failure (`set -e`).
@@ -88,6 +92,9 @@ asan_check_log() {
 }
 
 # ---- test source lists -------------------------------------------------------
+# The Base64 codec has its own unit test; it is also linked into the session and
+# server builds below because both encode/decode on the wire.
+base64_srcs=(tests/base64_test.c src/base64.c)
 net_srcs=(tests/net_test.c src/net.c)
 task_srcs=(tests/task_test.c src/task.c src/queue.c)
 pqueue_srcs=(tests/pqueue_test.c src/pqueue.c)
@@ -95,12 +102,35 @@ users_srcs=(tests/users_test.c src/users.c)
 queue_srcs=(tests/queue_test.c src/queue.c)
 storage_srcs=(tests/storage_test.c src/storage.c)
 worker_srcs=(tests/worker_test.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c)
-session_srcs=(tests/session_test.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c)
-server_srcs=(src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c)
+session_srcs=(tests/session_test.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c src/base64.c)
+server_srcs=(src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c src/base64.c)
 
 build() {   # build <out-name> <extra flags...> <sources...>
     local out=$1; shift
     "$CC" "${CFLAGS[@]}" "$@" -o "$BIN/$out"
+}
+
+# Current kernels can place TSan's shadow mapping outside the range it expects,
+# which makes the process die at startup with "unexpected memory mapping".
+# Running TSan binaries with ASLR disabled is the standard workaround; fall back
+# to a plain command when setarch is unavailable.
+tsan_setarch() {
+    command -v setarch >/dev/null 2>&1 &&
+        setarch "$(uname -m)" -R true >/dev/null 2>&1
+}
+run_tsan() {
+    if tsan_setarch; then
+        setarch "$(uname -m)" -R "$@"
+    else
+        "$@"
+    fi
+}
+tsan_server_cmd() {
+    if tsan_setarch; then
+        printf 'setarch %s -R ./%s/server_tsan' "$(uname -m)" "$BIN"
+    else
+        printf './%s/server_tsan' "$BIN"
+    fi
 }
 
 unit_asan() {           # ASan build + run
@@ -123,7 +153,7 @@ unit_tsan() {           # TSan build + run
     local name=$1; shift
     local -a srcs=("$@")
     build "${name}_tsan" "${TSAN[@]}" "${srcs[@]}"
-    "$BIN/${name}_tsan"
+    run_tsan "$BIN/${name}_tsan"
 }
 
 unit_valgrind() {       # plain build + run under Valgrind
@@ -133,8 +163,11 @@ unit_valgrind() {       # plain build + run under Valgrind
     "${VG_UNIT[@]}" "$BIN/$name"
 }
 
+# Register the codec unit test inside run_unit_all so plain, ASan, TSan and
+# Valgrind unit runs include it.
 run_unit_all() {        # run_unit_all <unit mode function>
     local fn=$1
+    "$fn" base64_test    "${base64_srcs[@]}"
     "$fn" net_test       "${net_srcs[@]}"
     "$fn" task_test      "${task_srcs[@]}"
     "$fn" pqueue_test    "${pqueue_srcs[@]}"
@@ -163,13 +196,17 @@ suite() {               # suite <server command (may include a valgrind prefix)>
         SUITE_LOGS=$(mktemp -d "${TMPDIR:-/tmp}/run_all_suite.XXXXXX")
     fi
     local t
+    # O7, like O0..O5, leaves its server output on the console so suite() can run
+    # ASan and Valgrind report checks on it. Do not redirect the server log inside
+    # O7 unless you also update the skip/check logic.
     for t in O0_smoke O1_single_client O2_many_client O3_same_user \
-             O4_quota_race O5_bad_input O6_shutdown; do
+             O4_quota_race O5_bad_input O6_shutdown O7_encoding; do
         echo "=== $t ==="
         if [ "$capture" -eq 1 ]; then
-            # O0..O5 leave the sanitizer output on the console; capture it so the
-            # expected report can be asserted. O6 redirects server output into its
-            # own $TMP/srv.log and asserts there (shutdown_check), so it is skipped.
+            # O0..O5 and O7 leave the sanitizer output on the console; capture it
+            # so the expected report can be asserted. O6 redirects server output
+            # into its own $TMP/srv.log and asserts there (shutdown_check), so it
+            # is skipped.
             env "${envs[@]+"${envs[@]}"}" SRV="$srv" bash "tests/$t.sh" 2>&1 \
                 | tee "$SUITE_LOGS/$t.log"
             if [ "$t" != O6_shutdown ]; then
@@ -196,7 +233,7 @@ case "$MODE" in
     tsan)
         run_unit_all unit_tsan
         build server_tsan "${TSAN[@]}" "${server_srcs[@]}"
-        TSAN_OPTIONS=halt_on_error=1 suite "./$BIN/server_tsan"
+        TSAN_OPTIONS=halt_on_error=1 suite "$(tsan_server_cmd)"
         ;;
     asan)
         run_unit_all unit_asan
@@ -216,7 +253,7 @@ case "$MODE" in
         run_unit_all unit_plain
         build server_tsan "${TSAN[@]}" "${server_srcs[@]}"
         echo "======== TSan integration suite ========"
-        TSAN_OPTIONS=halt_on_error=1 suite "./$BIN/server_tsan"
+        TSAN_OPTIONS=halt_on_error=1 suite "$(tsan_server_cmd)"
         echo "TSAN SUMMARY: no ThreadSanitizer reports (halt_on_error=1)"
         build server_asan "${ASAN[@]}" "${server_srcs[@]}"
         echo "======== ASan integration suite ========"

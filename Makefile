@@ -11,11 +11,14 @@ OBJ       = obj
 OBJ_TSAN  = obj_tsan
 OBJ_ASAN  = obj_asan
 
-SERVER_SRCS = src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c
+SERVER_SRCS = src/server.c src/session.c src/worker.c src/storage.c src/pqueue.c src/task.c src/queue.c src/users.c src/net.c src/base64.c
 
-CLIENT_SRCS = client/client.c src/net.c
+CLIENT_SRCS = client/client.c src/net.c src/base64.c
 
 UNIT_SRCS   = tests/session_test.c $(filter-out src/server.c,$(SERVER_SRCS))
+
+BASE64_TEST_SRCS = tests/base64_test.c src/base64.c
+BASE64_TEST_OBJS = $(BASE64_TEST_SRCS:%.c=$(OBJ)/%.o)
 
 SERVER_OBJS = $(SERVER_SRCS:%.c=$(OBJ)/%.o)
 CLIENT_OBJS = $(CLIENT_SRCS:%.c=$(OBJ)/%.o)
@@ -24,6 +27,7 @@ TSAN_OBJS   = $(SERVER_SRCS:%.c=$(OBJ_TSAN)/%.o)
 ASAN_OBJS   = $(SERVER_SRCS:%.c=$(OBJ_ASAN)/%.o)
 
 DEPS = $(SERVER_OBJS:.o=.d) $(CLIENT_OBJS:.o=.d) $(UNIT_OBJS:.o=.d) \
+       $(BASE64_TEST_OBJS:.o=.d) \
        $(TSAN_OBJS:.o=.d) $(ASAN_OBJS:.o=.d)
 
 .PHONY: all server client test tsan asan valgrind demo unit clean
@@ -50,6 +54,10 @@ $(BIN)/server_asan: $(ASAN_OBJS)
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) $^ -o $@ $(LDLIBS)
 
 $(BIN)/session_test: $(UNIT_OBJS)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
+
+$(BIN)/base64_test: $(BASE64_TEST_OBJS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
@@ -82,8 +90,9 @@ demo: all $(BIN)/server_tsan
 	@command -v valgrind >/dev/null || { echo "valgrind not installed"; exit 1; }
 	bash tests/run_all.sh demo
 
-unit: $(BIN)/session_test
+unit: $(BIN)/session_test $(BIN)/base64_test
 	./$(BIN)/session_test
+	./$(BIN)/base64_test
 
 clean:
 	rm -rf $(OBJ) $(OBJ_TSAN) $(OBJ_ASAN) $(BIN) storage session_test_dir \

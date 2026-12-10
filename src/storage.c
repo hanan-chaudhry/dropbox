@@ -114,14 +114,37 @@ static UserStore* get_store(Storage* s, const char* user, int create) {
         pthread_rwlock_unlock(&s->lock);
         return NULL;
     }
-    s->stores[s->nstores] = calloc(1, sizeof(UserStore));
-    strcpy(s->stores[s->nstores]->name, user);
-    pthread_mutex_init(&s->stores[s->nstores]->lock, NULL);
-    UserStore* us = s->stores[s->nstores++];
+    UserStore* us = calloc(1, sizeof(UserStore));
+    if(us == NULL) {
+        pthread_rwlock_unlock(&s->lock);
+        return NULL;
+    }
+    strcpy(us->name, user);
+    int rc = pthread_mutex_init(&us->lock, NULL);
+    if(rc != 0) {
+        free(us);
+        errno = rc;
+        pthread_rwlock_unlock(&s->lock);
+        return NULL;
+    }
     size_t cap = strlen(s->root) + 1 + MAX_USERNAME_LEN + 1 + MAX_FILENAME_LEN + 2;
     char u_path[cap];
-    path_for(s, user, NULL, 0, u_path, cap);
-    mkdir(u_path, 0700);
+    if(path_for(s, user, NULL, 0, u_path, cap) != 0) {
+        pthread_mutex_destroy(&us->lock);
+        free(us);
+        errno = EINVAL;
+        pthread_rwlock_unlock(&s->lock);
+        return NULL;
+    }
+    if(mkdir(u_path, 0700) != 0 && errno != EEXIST) {
+        int saved = errno;
+        pthread_mutex_destroy(&us->lock);
+        free(us);
+        errno = saved;
+        pthread_rwlock_unlock(&s->lock);
+        return NULL;
+    }
+    s->stores[s->nstores++] = us;
     pthread_rwlock_unlock(&s->lock);
     return us;
 }
@@ -280,17 +303,16 @@ TaskStatus storage_upload(Storage *s, const char *user, const char *file,
     }
     rc = write_all(t_fd, data, len);
     if(rc == -1) {
-        close(t_fd);
+        if(close(t_fd) != 0) perror("close");
         goto jump;
     }
-    close(t_fd);
+    if(close(t_fd) != 0) {
+        perror("close");
+        goto jump;
+    }
     rc = rename(tmp_path, path);
     if(rc == -1) {
         goto jump;
-    }
-    us = get_store(s, user, 0);
-    if(us == NULL) {
-        return ST_IOERR;
     }
     pthread_mutex_lock(&us->lock);
     idx = find_file(us, file);
@@ -310,7 +332,7 @@ TaskStatus storage_upload(Storage *s, const char *user, const char *file,
         pthread_mutex_unlock(&us->lock);
         return ST_IOERR;
     }
-    unlink(tmp_path);
+    if(unlink(tmp_path) != 0 && errno != ENOENT) perror("unlink");
     remove_entry(us, idx);
     us->reserved -= len;
     pthread_mutex_unlock(&us->lock);
@@ -318,9 +340,12 @@ TaskStatus storage_upload(Storage *s, const char *user, const char *file,
 }
 TaskStatus storage_download(Storage *s, const char *user, const char *file,
                             char **out, size_t *out_len) {
-    if(s == NULL || user == NULL || file == NULL || !valid_username(user) || !storage_valid_filename(file)) {
+    if(s == NULL || user == NULL || file == NULL || out == NULL || out_len == NULL ||
+       !valid_username(user) || !storage_valid_filename(file)) {
         return ST_BADNAME;
     }
+    *out = NULL;
+    *out_len = 0;
     UserStore* us = get_store(s, user, 0);
     if(us == NULL) {
         return ST_NOTFOUND;
@@ -331,29 +356,33 @@ TaskStatus storage_download(Storage *s, const char *user, const char *file,
         pthread_mutex_unlock(&us->lock);
         return ST_NOTFOUND;
     }
-    *out_len = us->files[idx].size;
+    size_t file_len = us->files[idx].size;
     size_t cap = strlen(s->root) + 1 + MAX_USERNAME_LEN + 1 + MAX_FILENAME_LEN + 2;
     char path[cap];
-    path_for(s, user, file, 0, path, cap);
+    if(path_for(s, user, file, 0, path, cap) != 0) {
+        pthread_mutex_unlock(&us->lock);
+        return ST_IOERR;
+    }
     int fd = open(path, O_RDONLY, 0600);
     if(fd == -1) {
-        *out_len = 0;
         pthread_mutex_unlock(&us->lock);
         return ST_IOERR;
     }
     pthread_mutex_unlock(&us->lock);
-    *out = calloc(1, *out_len);
+    *out = calloc(1, file_len);
     if(*out == NULL) {
-        *out_len = 0;
+        if(close(fd) != 0) perror("close");
         return ST_IOERR;
     }
-    int rc = read_all(fd, *out, *out_len);
+    int rc = read_all(fd, *out, file_len);
     if(rc == -1) {
+        if(close(fd) != 0) perror("close");
         free(*out);
-        *out = 0;
+        *out = NULL;
         return ST_IOERR;
     }
-    close(fd);
+    if(close(fd) != 0) perror("close");
+    *out_len = file_len;
     return ST_OK;
 }
 TaskStatus storage_delete(Storage *s, const char *user, const char *file) {
@@ -393,31 +422,40 @@ TaskStatus storage_delete(Storage *s, const char *user, const char *file) {
 }
 TaskStatus storage_list(Storage *s, const char *user,
                         char **out, size_t *out_len, size_t *nfiles) {
-    if (s == NULL || user == NULL || !valid_username(user)) {
+    if (s == NULL || user == NULL || out == NULL || out_len == NULL ||
+        nfiles == NULL || !valid_username(user)) {
         return ST_BADNAME;
     }
+    *out = NULL;
+    *out_len = 0;
+    *nfiles = 0;
     UserStore* us = get_store(s, user, 0);
     if(us == NULL) {
-        *nfiles = 0;
         *out = calloc(1, 1);
-        *out_len = 0;
-        return ST_OK;
+        return (*out == NULL) ? ST_IOERR : ST_OK;
     }
     pthread_mutex_lock(&us->lock);
     ssize_t cap = MAX_FILENAME_LEN + 1 + 20 + 1;
-    *out = calloc(1, (cap * us->nfiles) + 1);
+    size_t total = (size_t)cap * us->nfiles + 1;
+    *out = calloc(1, total);
+    if(*out == NULL) {
+        pthread_mutex_unlock(&us->lock);
+        return ST_IOERR;
+    }
     size_t wrote = 0;
     size_t lines = 0;
     for (size_t i = 0;i < us->nfiles;i++) {
         if(us->files[i].state == FILE_READY) {
-            ssize_t st;
-            if((st = snprintf(*out + wrote, (cap * us->nfiles) - wrote, "%s %lu\n", us->files[i].name, us->files[i].size)) > cap) {
-                fprintf(stderr, "snprintf\n");
+            size_t remaining = total - wrote;
+            int st = snprintf(*out + wrote, remaining, "%s %lu\n", us->files[i].name, us->files[i].size);
+            if(st < 0 || (size_t)st >= remaining) {
+                free(*out);
+                *out = NULL;
+                pthread_mutex_unlock(&us->lock);
+                return ST_IOERR;
             }
-            if(st > 0) {
-                lines++;
-                wrote += st;
-            } 
+            lines++;
+            wrote += (size_t)st;
         }
     }
     *out_len = wrote;
